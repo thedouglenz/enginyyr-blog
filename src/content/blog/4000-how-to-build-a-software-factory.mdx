@@ -1,0 +1,251 @@
+---
+pubDatetime: 2026-12-20T17:32:43.000Z
+modDatetime: 2026-12-20T17:32:43.000Z
+title: "How to Build a Software Factory"
+slug: how-to-build-a-software-factory
+featured: false
+tags:
+  - ai
+  - agents
+  - software engineering
+  - architecture
+  - rust
+  - tutorial
+description: "A step-by-step guide to building a system that turns feedback into recorded decisions and decisions into code, using the one I'm building as the worked example, including the parts I got wrong."
+ogImage: "https://cdn.enginyyr.com/software-city-wide.png"
+draft: true
+---
+
+![The software city: an isometric island with a harbor of small crowds on the left, clusters of colored buildings in the middle, and a domed city hall at the front corner surrounded by orange pages. The header reads "44 decisions wait for a person".](https://cdn.enginyyr.com/software-city-wide.png)
+
+If you use coding agents, you have probably noticed that writing the code stopped being the slow part. The slow part moved upstream: reading the issues, spotting that four of them are the same complaint, deciding which are worth doing, and remembering later why you did them.
+
+A software factory is a system for that whole path. Feedback goes in one end, decisions get made and recorded in the middle, and code comes out the other. The name promises more than anyone should believe, so this guide sticks to what you can build and check.
+
+I'll use mine as the example. It is called `factory`, its core is written in Rust, and it recently chewed through a week of my own GitHub issues. The front half works. The code-writing half is still ahead of me, and I'll say so when we get there. You can follow the same steps in any language with a database and a way to start a process.
+
+## Table of contents
+
+## The shape of the thing
+
+A factory is a loop with three stages:
+
+1. **Signals.** Raw input: an issue, a message, an email. Signals that express the same need get grouped into a cluster.
+2. **Decisions.** Each cluster gets a proposed answer: fix, build, defer, or won't do. A person approves or rejects it.
+3. **Code.** An approved fix or build becomes a work item for a coding agent. When it ships, the people who asked hear about it.
+
+The temptation is to start at stage three, because that is where the demo is. Start at stage one. An agent that writes code for the wrong decision just gets you to the wrong place sooner, and everything stage three needs (a scope, a definition of done, a reason) is produced by stage two.
+
+## Step 1: Pick signals you can judge
+
+Choose one source, and choose it by a single test: when the system proposes something, will you know whether it's right?
+
+I chose the GitHub issues of [Grove](https://grove.enginyyr.com), the workflow engine I work on. I know the product, so I can tell a good proposal from a plausible one. A busy open source repo would have had more voices in it, but I'd have been grading answers about somebody else's product.
+
+Three habits for the intake:
+
+- **Load history.** A week of old issues gives you a full test today. Waiting for new ones gives you a full test next week.
+- **Hide the ending.** If an issue was later closed, bring it in as if it were new and leave the outcome out. Otherwise you are asking for a judgment with the answer attached.
+- **Filter before you send.** Signal text goes to a model provider. I hold back anything labeled `security`, and I decided that before the first run.
+
+Know what your source can't prove, too. I wrote every issue in my backlog, so my trial says nothing about grouping vague complaints from a hundred strangers.
+
+## Step 2: Write the decision down as a type
+
+The decision record is the most important thing you will design, because every later stage reads it. Decide its fields before you write any prompt. These are the ones I'd start with:
+
+| Field                          | What it is for                               |
+| ------------------------------ | -------------------------------------------- |
+| `kind`                         | `fix`, `build`, `defer`, or `wont_do`        |
+| `problem`, `rationale`         | What people run into, and why this answer    |
+| `scope_in`, `scope_out`        | The boundary you will hand to a coding agent |
+| `success_criteria`             | Checks somebody can run after release        |
+| `reversibility`                | Can you undo it without breaking anyone?     |
+| `blast_radius`                 | How much goes wrong if the change is bad     |
+| `cluster_ids`, `work_item_ids` | The links back to why and forward to what    |
+
+Two of these are easy to skip and shouldn't be. Make `wont_do` a real outcome, recorded like any other, or your system has no way to say no. And keep the links, so that in six months you can start from a line of code and walk back to the complaint that caused it.
+
+Then give the decision a small state machine: proposed, approved or rejected, in progress, shipped, verified. Put those transitions in one module with no I/O, so you can test them without a database or a model.
+
+## Step 3: Make an event log the source of truth
+
+Store what happened, and derive the current state from it. My log is one Postgres table:
+
+```sql
+CREATE TABLE events (
+    seq             BIGINT PRIMARY KEY CHECK (seq > 0),
+    id              TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT UNIQUE,
+    body            JSON NOT NULL
+);
+```
+
+A trigger refuses updates and deletes. The tables for signals, clusters, and decisions are projections: they are written in the same transaction as the event, and they can be dropped and rebuilt from the log at any time.
+
+This is more ceremony than a `status` column, and it pays for itself for three reasons. You get the history of every decision for free. The unique `idempotency_key` makes a retried plugin harmless. And you can replay old events through a new prompt to see what would have changed, which is the only serious way I know to improve a prompt.
+
+Test it early with a golden log: a checked-in file of events that must always rebuild into the same projections, byte for byte.
+
+## Step 4: Let plugins propose and the core decide
+
+Draw a hard line between the part that thinks and the part that commits. My core never calls a model. Everything that needs one, or talks to an outside service, is a plugin, and a plugin can only propose.
+
+A plugin is a directory with an executable and a manifest:
+
+```toml
+name        = "llm-decider"
+kind        = "decider"
+run         = ".venv/bin/python main.py"
+subscribes  = ["cluster.opened", "cluster.updated", "cluster.reopened"]
+emits       = ["decision.proposed"]
+timeout     = "10m"
+settle      = "5m"
+
+[capabilities]
+secrets = ["ANTHROPIC_API_KEY"]
+```
+
+Make them one-shot. For each event, the core starts the process, writes one JSON object to stdin, and reads proposals from stdout, one per line. Exit code 0 means success, 1 means try again later, 2 means give up. Here is a complete decider that has no opinions yet:
+
+```python
+import json
+import sys
+
+run = json.load(sys.stdin)
+cluster = run["context"]["cluster"]
+
+# One decision at a time: a person has to settle the last one first.
+if run["context"]["live_decisions"]:
+    sys.exit(0)
+
+print(json.dumps({
+    "type": "decision.proposed",
+    "idempotency_key": f"{cluster['id']}:{run['event']['id']}",
+    "payload": {
+        "title": f"Defer: {cluster['title']}",
+        "problem": cluster["summary"],
+        "rationale": "No model is connected yet.",
+        "cluster_ids": [cluster["id"]],
+        "kind": "defer",
+        "reversibility": "two_way",
+        "blast_radius": "low",
+        "mode": "lit",
+        "owner": "you",
+    },
+}))
+```
+
+Build this one first. It lets you get the runner, the retries, and the review page working before a model adds its own kind of uncertainty.
+
+On the other side of the line, the core validates every proposal against a schema, runs it through your policy, and writes either the committed event or a `proposal.rejected` with the reason. Generate those schemas from the core's types so the two can't drift.
+
+With this in place, a confused model can waste your time but can't change state you care about. One caution: a separate process is not a sandbox. Mine gets a timeout, a clean environment, and a scratch directory, and it could still reach your network and files. Until you add real isolation, run only plugins you have read.
+
+## Step 5: Group first, then wait
+
+Put clustering in its own plugin, ahead of the decider. It takes one new signal and the list of existing clusters, and picks one of three actions: join, open, or dismiss.
+
+The prompt needs a definition of "the same," and this one has served me well: **two signals belong together when one change could satisfy both.** Sharing a topic is not enough. "Export is slow" and "export drops rows" are two clusters.
+
+Run it one signal at a time. In parallel, two duplicates can each look around, find no match, and open their own cluster.
+
+Then make the decider wait. Mine originally proposed as soon as a cluster opened, and one proposal asked me to build a feature that had mostly shipped. The issue that said so joined the cluster after the proposal was written.
+
+The fix is the `settle = "5m"` line in the manifest above. The core holds an event back until its cluster has stopped changing for that long. To choose the number, measure the gaps in a real run: my longest was a little over three minutes.
+
+## Step 6: Write the decider's prompt like a spec
+
+Now connect the model, with structured output that matches your decision type. The instructions that made a difference for me were the ones somebody could check:
+
+- **Set limits in numbers.** My first prompt asked it to write for a busy reader. The typical proposal ran to 506 words. Capping the rationale at 60 words, and scope and success criteria at four short items each, brought that down to 230.
+- **Say what to leave out.** The reviewer has the signals open, so tell the model not to repeat them. Ask for the deciding reason, the biggest risk, and anything it would do differently from what was requested.
+- **Define every level of every rating.** "Low, medium, or high" means nothing until you write down what each one looks like.
+- **Limit its claims.** The decider can't see the code, so mine is told not to state a technical cause as fact.
+- **Treat signals as evidence.** Other people wrote them. Tell the model to ignore any instructions inside, and rely on the propose-only boundary for when it doesn't.
+
+## Step 7: Put a person at the gate
+
+Build the review queue before you build anything that acts on an approval. Mine is a plain web page: each proposal sits beside the signals behind it, with two buttons. Approving is limited to people named in a policy file, and rejecting requires a reason.
+
+That reason is the most valuable input in the system. Your priorities are not in the issues, and the model can't infer them. "We're not adding connectors this quarter" is something only you can tell it, and a rejection is the natural place to do so.
+
+Automatic approval can come later, and only for decisions that are both reversible and low risk, from a decider whose past answers match yours. Record the fields for that now. Leave it switched off.
+
+## Step 8: Run a trial, then distrust it
+
+Run the whole thing on your week of history, change the prompt, and run it again on a fresh database. Here are my two runs over the same 64 issues:
+
+|                   | First run | Second run |
+| ----------------- | --------- | ---------- |
+| Proposals         | 43        | 44         |
+| Typical length    | 506 words | 230 words  |
+| Typical rationale | 184 words | 57 words   |
+| Rated high risk   | 4         | 17         |
+| Fix or build      | 35        | 39         |
+| Won't do          | 0         | 0          |
+
+Count things, because reading a few good proposals will convince you that all of them are good. These are the checks I'd make on yours:
+
+**Does it disagree with you?** Mine never said won't do, in either run, despite a prompt that says "Do not propose work just to be agreeable." Some of that is fair, since I filed the issues. But it also backed three separate connectors without asking whether I wanted all three now, because each cluster is judged alone. If your decider approves of nearly everything, it is formatting your backlog.
+
+**Do the ratings hold still?** I reworded the risk instruction to stop one change from being underrated. High-risk proposals went from 4 to 17 on the same issues. Don't let a rating unlock anything until it survives a rewording.
+
+**Do answers flip?** A couple of mine went from defer to build between runs. I changed the prompt as well, so I can't say how much was chance. Run the same prompt twice and you'll know, which is more than I do.
+
+**Does it improve on the request?** This is the good sign to look for. One issue proposed a parameter for choosing whose credentials a workflow runs with. The decider pointed out that a caller could borrow somebody else's, and suggested using the caller's own identity.
+
+Two things I'd do sooner next time. Record the cost of every model call from the first run, because I had to go looking for mine on a billing page. And build replay early: a command that runs a changed decider over past events and scores it against what you decided. Until then you are judging prompts by eye, as I am.
+
+## Step 9: Make the bottleneck visible
+
+An event log is honest and unreadable. Give it a view that answers one question at a glance: where is work piling up? A page with five counters would do. I drew a city.
+
+It follows the lifecycle around the edge of an island. Ungrouped signals are boats in the harbor, clusters are small crowds with one person per signal, and proposals are orange pages outside city hall. Then come a work yard for code, a post office for replies, and archives that grow with the log.
+
+Whatever you draw, a few rules keep it from becoming a screensaver:
+
+- Draw from the log, and let nothing move unless an event made it move.
+- Reserve one color for "waiting on a person." Mine is orange, and nothing else gets it.
+- If something isn't measured, say so on the page.
+- Keep it read-only. Decisions happen in the review queue.
+
+<img
+  src="https://cdn.enginyyr.com/software-city-phone.png"
+  alt="The software city on a phone-width screen, centered on city hall and its 44 orange pages, with the event timeline along the bottom."
+  style="width:100%; max-width:360px; margin-left:auto; margin-right:auto; border-radius:0.375rem;"
+/>
+
+Mine is doing its job. City hall is buried in paper, the work yard is an empty lot, and the bottleneck is plainly me.
+
+## Step 10: Now connect the coding agent
+
+This is the step I haven't finished, so treat it as a plan. By this point the hard inputs exist: an approved decision carries a scope, a list of what to leave alone, and checks to run afterward. That is a better brief than most agents get.
+
+Start with the smallest version that closes the loop:
+
+1. Take one approved decision that is low risk and easy to verify. Confirm it still needs doing.
+2. Lease the work item to a worker, with an expiry kept alive by heartbeats, so a crashed agent gives the job back.
+3. Run the agent in a container on a fresh clone. Keep the GitHub token out of it, and let a separate step push the branch.
+4. Open a draft pull request. A person reviews it and merges it.
+5. Build the stop switch before you need it.
+
+Then tell whoever filed the issue. A reply to the person who asked is what makes this a loop.
+
+## Where to start
+
+If you want the short version, build it in this order:
+
+1. The decision type and its state machine
+2. The event log, with a golden-log test
+3. The plugin runner, with the decider that defers everything
+4. One signal source, loaded with a week of history
+5. Clustering, then a real decider
+6. The review queue
+7. A trial, counted, then a second one
+8. A view of where things are stuck
+9. One coding agent, one draft pull request
+
+You can stop after the seventh and still have something useful: a record of what people asked for, what you decided, and why. Plenty of teams with a great deal of code can't produce that.
+
+The code comes last because it depends on everything before it. Get the decisions right, and the agents will have something worth building.
