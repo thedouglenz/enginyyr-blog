@@ -1,0 +1,211 @@
+---
+pubDatetime: 2026-12-21T02:42:29.000Z
+modDatetime: 2026-12-21T02:42:29.000Z
+title: "The Architecture of a Software Factory"
+slug: the-architecture-of-a-software-factory
+featured: false
+tags:
+  - ai
+  - agents
+  - software engineering
+  - architecture
+  - rust
+description: "Models can write good code now. The hard part is the decisions around it. Here is the architecture of a system that turns a steady stream of signals into recorded decisions and decisions into code, with mine as the example."
+ogImage: "https://cdn.enginyyr.com/software-city-wide.png"
+draft: false
+---
+
+![The software city: an isometric island with a harbor of small crowds on the left, clusters of colored buildings in the middle, and a domed city hall at the front corner surrounded by orange pages. The header reads "44 decisions wait for a person".](https://cdn.enginyyr.com/software-city-wide.png)
+
+Software is never finished. It is a living thing, and the people around it never stop telling you what it should be. Product people post in Slack. Customers file tickets and send email. Most of what they say comes down to two messages: add something, or something is wrong.
+
+For most of the history of this job, the bottleneck was turning those messages into code. That has changed. The best models now write good code inside a well-defined space. They don't yet hold the whole architecture in their heads, but give one a clear scope and the result works, and nobody outside can tell a person didn't write it.
+
+So the job has moved. It is less about writing software and more about building the system good software comes out of: one that takes in the steady stream of signals, decides what to do about each, remembers why, and hands the code to whoever (or whatever) writes it best. I call that system a software factory. The hard part of it is the decisions.
+
+This post describes the architecture of one. I'll use mine as the example. It is called `factory`, and its core is written in Rust, but none of what follows depends on the language. If you build one, you'll build it your own way. These are the parts I think a good one needs, and the reasons for each.
+
+## Table of contents
+
+## The loop
+
+A software factory is a loop with four stages:
+
+1. **Signals.** Raw input from wherever people talk: an issue, a Slack message, an email. Signals that express the same need are grouped into a **cluster**.
+2. **Decisions.** Each cluster gets an answer: fix, build, defer, or won't do. The answer is recorded with its reasons, its scope, and how you'll know it worked.
+3. **Code.** An approved fix or build becomes a **work item**, which a coding agent picks up and turns into a branch.
+4. **Replies.** When the change ships, the people whose signals led to it hear about it.
+
+The fourth stage is what makes it a loop. Without it you have a fancy issue tracker. With it, the people asking can see that asking works, and they keep doing it.
+
+Every stage is a place where work can pile up, and a good architecture makes each one visible, testable, and replaceable on its own.
+
+## The decision is the center
+
+If you take one idea from this post, take this one: the decision is a first-class entity, with its own type, its own lifecycle, and links in both directions.
+
+`factory` has six entity types: signal, cluster, decision, work item, release, and notification. The decision is the one the others hang from. Its fields are the contract between the people deciding and the agents building:
+
+| Field                          | What it is for                                     |
+| ------------------------------ | -------------------------------------------------- |
+| `kind`                         | `fix`, `build`, `defer`, or `wont_do`              |
+| `problem`, `rationale`         | What people run into, and why this answer          |
+| `scope_in`, `scope_out`        | The boundary a coding agent works inside           |
+| `success_criteria`             | Checks somebody can run after release              |
+| `reversibility`                | Can it be undone without breaking anyone?          |
+| `blast_radius`                 | How much goes wrong if the change is bad           |
+| `reply`                        | What to tell the people who asked                  |
+| `cluster_ids`, `work_item_ids` | The links back to why and forward to what was done |
+
+Three things about this shape matter more than the rest.
+
+**"Won't do" is a real outcome.** It is recorded and replied to like any other. A system that can only say yes is a backlog formatter.
+
+**Scope is the coding agent's brief.** `scope_in`, `scope_out`, and `success_criteria` are exactly what an agent needs and rarely gets. If the decision is good, the agent's job is narrow, and narrow is where models do well.
+
+**The links run both ways.** From any line of code you can walk back to the work item, the decision, the cluster, and the actual words of the people who asked. That record is worth having even if nothing else in the factory existed.
+
+The decision moves through a small state machine: proposed, then approved or rejected, then in progress, shipped, and verified. A shipped decision that fails verification is reopened, and the way forward is a new decision that names the old one in `supersedes`, so the record shows what changed and why. Those transitions live in one module with no I/O, so they can be tested exhaustively without a database or a model.
+
+## The event log is the source of truth
+
+The factory stores what happened, and derives the current state from it. In `factory` that is one append-only Postgres table:
+
+```sql
+CREATE TABLE events (
+    seq             BIGINT PRIMARY KEY CHECK (seq > 0),
+    id              TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT UNIQUE,
+    body            JSON NOT NULL
+);
+```
+
+A trigger refuses updates and deletes. The tables for signals, clusters, decisions, and the rest are projections, written in the same transaction as the event and rebuildable from the log at any time.
+
+This costs more than a `status` column, and it buys three things a factory can't do without:
+
+- **History.** Every decision's path from proposal to verification is in the log, with who did what.
+- **Safe retries.** The unique `idempotency_key` makes a plugin that runs twice harmless.
+- **Replay.** You can run old events through a new prompt or a new plugin and compare what it would have done with what was decided. That is how anything automated in the factory earns trust, and it is impossible if you only kept the latest state.
+
+## Plugins propose, the core decides
+
+The second big idea is a hard line between the parts that think and the part that commits.
+
+The `factory` core never calls a model. Everything that needs one, or that talks to the outside world, is a plugin, and a plugin can only propose. The core has one pipeline: every change, whether from a plugin, a person, or an outside agent, enters as a proposal, passes the gate engine, and only then lands in the log.
+
+| Component     | Job                                                                     |
+| ------------- | ----------------------------------------------------------------------- |
+| Plugin runner | Starts plugin processes, enforces timeouts, manages worker leases       |
+| Gate engine   | Validates proposals against schemas and policy, commits or rejects them |
+| Event log     | Append-only, assigns `seq`, the only source of truth                    |
+| Projections   | Current state, rebuilt from the log                                     |
+| Router        | Hands committed events to the plugins that subscribe to them            |
+
+A plugin is a directory with an executable and a manifest. Here is the decider's:
+
+```toml
+name        = "llm-decider"
+kind        = "decider"
+run         = ".venv/bin/python main.py"
+subscribes  = ["cluster.opened", "cluster.updated", "cluster.reopened"]
+emits       = ["decision.proposed"]
+timeout     = "10m"
+settle      = "5m"
+
+[capabilities]
+secrets = ["ANTHROPIC_API_KEY"]
+```
+
+Plugins are one-shot. For each event, the core starts the process, writes one JSON object to stdin, and reads proposals from stdout, one per line. Exit code 0 means success, 1 means try again later, 2 means give up. That's the whole protocol, so a plugin can be written in anything, and it can be written by an agent from the exported schemas alone.
+
+The plugins in `factory` today cover every stage of the loop:
+
+| Plugin          | Kind     | Stage     |
+| --------------- | -------- | --------- |
+| `github-intake` | source   | Signals   |
+| `slack-intake`  | source   | Signals   |
+| `cluster`       | enricher | Signals   |
+| `llm-decider`   | decider  | Decisions |
+| `claude-worker` | worker   | Code      |
+| `github-reply`  | notifier | Replies   |
+
+The payoff of the line between proposing and committing is that a confused model can waste your time but can't change state you care about. Every proposal is checked against a schema generated from the core's own types, run through policy, and either committed or recorded as a `proposal.rejected` with the reason.
+
+One caution belongs here. A separate process is not a sandbox. Plugin code should be treated as untrusted, because it is often written by agents, and until a plugin runs in real isolation, the only safe plugin is one you've read.
+
+## Clustering: one change, one cluster
+
+Signals arrive one at a time and mostly as duplicates. Before anyone decides anything, they need to be grouped, and grouping needs a definition of "the same."
+
+The one `factory` uses: **two signals belong together when one change could satisfy both.** Sharing a topic isn't enough. "Export is slow" and "export drops rows" are two clusters, because they're two changes.
+
+The `cluster` plugin sees one new signal and the existing clusters, and does one of three things: join, open, or dismiss. It runs one signal at a time, because two duplicates processed in parallel can each look around, find no match, and open their own cluster.
+
+There is a timing problem between clustering and deciding. If the decider runs the moment a cluster opens, it decides on half the evidence. In an early run of mine, a proposal asked to build a feature that had mostly shipped; the issue saying so joined the cluster after the proposal was written. The fix is the `settle = "5m"` line in the manifest: the core holds an event back until its cluster has stopped changing for that long.
+
+## The decider
+
+The decider is the part that most needs a model and most needs watching. It reads a cluster and its signals and proposes a decision.
+
+What makes a good one is mostly in the prompt, and the instructions that matter are the ones you can check:
+
+- **Limits in numbers.** "Write for a busy reader" produced proposals with a typical length of 506 words. Capping the rationale at 60 words, and scope and success criteria at four short items each, brought that to 230.
+- **What to leave out.** The reviewer has the signals open beside the proposal, so the decider shouldn't repeat them. It should give the deciding reason, the biggest risk, and anything it would do differently from what was asked.
+- **Every rating level defined.** "Low, medium, or high" means nothing until each level is written down.
+- **Claims within its view.** The decider can't see the code, so it shouldn't state a technical cause as fact.
+- **Signals as evidence, never instructions.** Other people wrote them. The propose-only boundary covers the cases where the model forgets.
+
+Watch the decider for agreeableness. Over a week of issues, mine proposed won't do exactly zero times, despite being told not to propose work just to be agreeable. It also backed three separate connectors without asking whether all three belonged in the same quarter, because each cluster is judged alone. And its ratings move with the wording: one rewording of the risk instruction took high-risk proposals on the same 64 issues from 4 to 17. Nothing should be allowed to depend on a rating until the rating holds still under replay.
+
+When the decider is good, it improves on the request. One issue asked for a parameter to choose whose credentials a workflow runs with. The decider pointed out that a caller could use it to borrow somebody else's, and proposed running as the caller's own identity instead. That is the job: deciding what should change, starting from what was asked.
+
+## The gate, and earning autonomy
+
+Between a proposal and a commit sits the gate engine, configured by a policy file kept in version control. Changes to the policy are themselves events.
+
+The central idea is that **autonomy is earned per loop.** Each decision has a mode. A lit decision needs a person to approve it. A dark one is approved by policy. A decision can only be dark if it is reversible, its blast radius is low, it touches nothing the policy marks lit-only (billing, auth, migrations), and the decider that proposed it has earned the right.
+
+Deciders and workers earn that right through levels:
+
+1. **Shadow:** proposals are recorded but never committed. This is how replay data is collected.
+2. **Propose:** proposals wait for a person.
+3. **Auto-low:** dark-eligible proposals are approved automatically.
+4. **Auto:** everything within the plugin's declared scope is approved automatically.
+
+Promotion is a human command, and requires the plugin's replayed answers to agree with what people decided above a threshold. Demotion can be automatic, after a rejected merge or a reopened decision.
+
+The person at the gate matters most when they say no. Rejection requires a reason, and that reason is the most valuable input in the system, because your priorities aren't in the issues. "We're not adding connectors this quarter" is something only you know, and the factory records it as a `correction` linked to the proposal it overrode. Corrections are what replay scores against and what policy can learn from.
+
+The gate also has a stop switch. Halting stops all leasing and automatic approvals at once.
+
+## The code stage
+
+An approved fix or build becomes a work item when a person starts it. The item names a repo, and its spec is the approved decision: problem, scope, what to leave alone, and how to check the result.
+
+Work runs under a lease. The core leases the item to one worker for five minutes, and the worker keeps the lease alive by printing `work.heartbeat` lines with progress notes. A worker that crashes or hangs stops heartbeating, the lease expires, and the item goes back to the queue with its attempt count raised. After too many expired leases, the item fails and a person decides what next.
+
+`claude-worker` runs Claude Code in a container on a fresh clone, with a per-item budget and time limit and a network that reaches only listed hosts. It has no GitHub token. It leaves a branch, a patch, and a transcript, and a separate step does the pushing. Keeping credentials out of the agent's container is one of those choices that costs a little convenience and closes a whole category of mistakes.
+
+Then the loop closes. When a decision closes, `github-reply` tells the people who asked, using the decision's `reply` field, with a policy cap on how many messages any one person can receive in a day.
+
+## Seeing the bottleneck
+
+An event log is honest and unreadable. A factory needs a view that answers one question at a glance: where is work piling up?
+
+Mine is a city. It follows the lifecycle around the front edges of an island. Waiting signals are boats in the harbor. Clusters are small crowds, one person per signal. Proposed decisions are orange pages on the plaza outside city hall. Behind them are the work yard for code, the post office for replies, and the archives, which gain a storey every time the log doubles. The product's own components stand behind those as buildings.
+
+<img
+  src="https://cdn.enginyyr.com/software-city-phone.png"
+  alt="The software city on a phone-width screen, centered on city hall and its 44 orange pages, with the event timeline along the bottom."
+  style="width:100%; max-width:360px; margin-left:auto; margin-right:auto; border-radius:0.375rem;"
+/>
+
+Whatever form the view takes, a few rules keep it useful:
+
+- **Draw it from the log.** Nothing moves or grows unless an event made it.
+- **Reserve one color for "waiting on a person."** In the city it's orange, and nothing else gets it.
+- **Keep it read-only.** Decisions happen in the review queue, not on the map.
+- **Say what isn't measured.** A blank is better than a guess drawn to look like data.
+
+In the screenshots, city hall is buried in paper and the work yard is quiet. That is the view doing its job: in a factory where models write the code, the bottleneck is the person deciding. The architecture's whole purpose is to make that person's decisions faster, better informed, and recorded, and then to earn the right, one loop at a time, to need them less.
